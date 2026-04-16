@@ -411,10 +411,18 @@ Businesses publish their profile at `/.well-known/ucp`. An example:
           "spec": "https://ucp.dev/{{ ucp_version }}/specification/identity-linking",
           "schema": "https://ucp.dev/{{ ucp_version }}/schemas/common/identity_linking.json",
           "config": {
+            "providers": {
+              "app.example.login": {
+                "auth_url": "https://accounts.example-login.app/"
+              },
+              "com.example.merchant": {
+                "auth_url": "https://merchant.example.com/"
+              }
+            },
             "capabilities": {
               "dev.ucp.shopping.checkout": {},
               "dev.ucp.shopping.order": {
-                "required": true,
+                "auth_required": true,
                 "scopes": ["read", "manage"]
               }
             }

@@ -25,26 +25,29 @@ The Identity Linking capability enables a **platform** to obtain authorization
 to perform actions on behalf of a **buyer** on a **business**'s (relying
 party) site.
 
-This linkage is foundational for buyer-authenticated commerce experiences: accessing
-loyalty benefits, personalized offers, saved addresses, wishlists, and order
-history. Capabilities without identity linking still operate at public or
-agent-authenticated access levels — identity linking upgrades the experience,
-it does not gate it.
+This linkage is foundational for buyer-authenticated commerce experiences:
+accessing loyalty benefits, personalized offers, saved addresses, wishlists,
+and order history. Capabilities without identity linking still operate at
+public or agent-authenticated access levels — identity linking upgrades the
+experience, it does not gate it.
 
 **This specification uses
 [OAuth 2.0](https://datatracker.ietf.org/doc/html/rfc6749){ target="_blank" }**
-as the v1 auth mechanism. The schema is designed for incremental extension:
-future versions will add delegated identity provider support and multi-mechanism
-negotiation without breaking changes to this version (see
-[Future Extensibility](#future-extensibility)).
+as the authentication mechanism. When a buyer's identity has already been
+established with an external identity provider, this specification uses the
+[OAuth Identity and Authorization Chaining](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-chaining-08){ target="_blank" }
+pattern to propagate that identity across trust boundaries — enabling a
+platform to obtain business-issued tokens without a new browser-based OAuth
+flow.
 
 ### Participants
 
 | UCP Role | Identity Role | Description |
 | :------- | :------------ | :---------- |
-| **Platform** | User Agent | Trusted intermediary that initiates identity linking and presents buyer identity tokens to businesses on behalf of the buyer. |
-| **Business** | Authorization Server / Relying Party | Hosts its own OAuth 2.0 authorization server. Authenticates buyers and issues access tokens scoped to UCP capabilities. |
-| **Buyer** | Resource Owner | The person whose identity is being linked. Grants explicit consent to the platform during the OAuth authorization flow. |
+| **Identity Provider (IdP)** | Identity Provider | Authenticates buyers and issues tokens. May be the business itself or an external service. |
+| **Business** | Relying Party (RP) | Validates IdP assertions and issues its own tokens to authorize buyer operations. |
+| **Platform** | User Agent | Trusted intermediary that mediates IdP selection, account linking, and per-business consent on behalf of the buyer. |
+| **Buyer** | Resource Owner | The person whose identity is being linked. Grants explicit consent during the OAuth authorization flow. |
 
 ### Access Levels
 
@@ -83,10 +86,20 @@ absence of identity linking.
 * **SHOULD** include a unique, unguessable `state` parameter in the
     authorization request to prevent CSRF
     ([RFC 6749 §10.12](https://datatracker.ietf.org/doc/html/rfc6749#section-10.12){ target="_blank" }).
+* When `config.providers` is present in the business's identity linking
+    capability, the platform **SHOULD** select a provider it supports from
+    the business's advertised list (see
+    [Identity Providers](#identity-providers)).
+* Before initiating identity chaining with a business, the platform
+    **SHOULD** offer the buyer a choice of available identity providers and
+    indicate that the selected provider's identity will be shared with the
+    business.
 * Revocation and security events:
     * **MUST** call the business's token revocation endpoint
         ([RFC 7009](https://datatracker.ietf.org/doc/html/rfc7009){ target="_blank" })
         when a buyer initiates an unlink action on the platform side.
+    * **SHOULD** revoke tokens at both layers when a buyer initiates an
+        unlink action (see [Token Lifecycle](#token-lifecycle)).
     * **SHOULD** support
         [OpenID RISC Profile 1.0](https://openid.net/specs/openid-risc-1_0-final.html){ target="_blank" }
         to handle asynchronous account updates and cross-account protection
@@ -98,7 +111,9 @@ absence of identity linking.
     ([RFC 6749](https://datatracker.ietf.org/doc/html/rfc6749){ target="_blank" }).
 * **MUST** publish authorization server metadata via
     [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }
-    at `/.well-known/oauth-authorization-server`.
+    at `/.well-known/oauth-authorization-server`. When the business delegates
+    authentication to an external identity provider, the IdP's `auth_url`
+    serves as the base for RFC 8414 discovery instead.
 * **MUST** populate `scopes_supported` in RFC 8414 metadata to allow platforms
     to detect scope mismatches before initiating an authorization flow.
 * **MUST** return the `iss` parameter in the authorization response
@@ -118,6 +133,17 @@ absence of identity linking.
     `access_token`s issued from it.
 * **MUST** support revocation requests authenticated with the same client
     credentials used at the token endpoint.
+* **MAY** declare trusted identity providers in `config.providers`
+    (see [Identity Providers](#identity-providers)).
+* Businesses **MUST** only list identity providers they explicitly trust.
+* When the business lists external identity providers in `config.providers`,
+    the business **MUST** support the JWT bearer assertion grant type
+    ([RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523){ target="_blank" })
+    at its token endpoint to accept JWT authorization grants from trusted IdPs.
+    The business **MUST** include
+    `urn:ietf:params:oauth:grant-type:jwt-bearer` in
+    `grant_types_supported` in its
+    [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" } metadata.
 * **SHOULD** provide an account creation flow if the buyer does not already have
     an account, or return a `continue_url` in an `identity_required` error
     response (see [Error Handling](#error-handling)) pointing to an onboarding
@@ -214,6 +240,349 @@ authorization response.
 where `code_verifier` is absent or does not verify against the stored
 `code_challenge`.
 
+## Identity Providers
+
+Businesses **MAY** declare trusted identity providers in the `config.providers`
+map of their `dev.ucp.common.identity_linking` capability entry. Each provider
+is keyed by a reverse-domain identifier and specifies an `auth_url` for
+OAuth 2.0 discovery.
+
+When `config.providers` is absent, platforms fall back to
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" } discovery on the
+business domain — preserving the baseline behavior described above.
+
+### Provider Configuration
+
+Each provider entry uses OAuth 2.0 with
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" } discovery. The only
+required field is the discovery base URL:
+
+| Field | Type | Required | Description |
+| :---- | :--- | :------- | :---------- |
+| `auth_url` | string (URI) | Yes | Base URL for authorization server metadata discovery. |
+
+Platforms **MUST** discover authorization server metadata from `auth_url`
+using the following resolution hierarchy:
+
+1. **RFC 8414 (Primary)**: Append `/.well-known/oauth-authorization-server` to
+   `auth_url` and fetch. If the response is `2xx`, use this metadata. If the
+   response is `404 Not Found`, proceed to step 2. For any other non-2xx
+   response or network error, the platform **MUST** abort — **MUST NOT**
+   proceed to the fallback.
+2. **OIDC Discovery (Fallback)**: Append `/.well-known/openid-configuration`
+   to `auth_url` and fetch. If the response is `2xx`, use this metadata. For
+   any non-2xx response or network error, the platform **MUST** abort the
+   account linking process.
+
+### Provider Discovery
+
+The platform reads the business's `config.providers` map from the
+`dev.ucp.common.identity_linking` capability entry. The platform selects a
+provider it can perform account linking with (or already holds a token for).
+
+A business **MAY** list itself as a provider entry. This represents
+business-hosted OAuth using the same discovery mechanism as external providers.
+When the platform selects a self-listed provider (i.e., the provider's
+`auth_url` resolves to the business's own authorization server), the platform
+uses the standard Authorization Code flow described in
+[Account Linking Flow](#account-linking-flow) — the
+[Accelerated IdP Flow](#accelerated-idp-flow) is not needed because the
+business is both the identity provider and the relying party.
+
+### Business Profile Example
+
+```json
+{
+  "ucp": {
+    "version": "2026-01-11",
+    "capabilities": {
+      "dev.ucp.common.identity_linking": [{
+        "version": "2026-01-11",
+        "spec": "https://ucp.dev/specification/identity-linking",
+        "schema": "https://ucp.dev/schemas/common/identity_linking.json",
+        "config": {
+          "providers": {
+            "app.example.login": {
+              "auth_url": "https://accounts.example-login.app/"
+            },
+            "com.example.merchant": {
+              "auth_url": "https://merchant.example.com/"
+            }
+          },
+          "capabilities": {
+            "dev.ucp.shopping.checkout": {},
+            "dev.ucp.shopping.order": {
+              "auth_required": true,
+              "scopes": ["read", "manage"]
+            }
+          }
+        }
+      }]
+    }
+  }
+}
+```
+
+In this example, the business trusts `app.example.login` as an external IdP
+and also lists itself (`com.example.merchant`) as a provider for
+business-hosted OAuth. Checkout has buyer-scoped features (saved addresses,
+loyalty) but works without auth (guest checkout). Order requires buyer auth
+and offers fine-grained sub-scopes (`read`, `manage`).
+
+## Account Linking
+
+Account linking is the initial OAuth flow between the platform and an identity
+provider. This is a one-time operation per IdP — once complete, the token is
+reusable across businesses that trust the same provider.
+
+### Flow
+
+1. Platform discovers `config.providers` in the business's identity linking
+   capability.
+2. Platform selects a provider it supports from the business's list.
+3. If the platform holds no token for the selected provider, it initiates
+   account linking with the preferred provider:
+    * Performs [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }
+      discovery against the provider's `auth_url`.
+    * Selects a grant type from the IdP's `grant_types_supported` metadata
+      and executes the corresponding OAuth 2.0 flow against the discovered
+      endpoints.
+    * Stores the resulting access token and refresh token.
+
+Account linking follows the OAuth mechanics described in the
+[General Guidelines](#general-guidelines) — the only difference is the
+authorization server is the IdP (discovered from `auth_url`), not the
+business's own domain. Platforms **MAY** support additional grant types
+advertised by the IdP, such as streamlined linking extensions for
+server-to-server token exchange.
+
+### Headless and Agentic Contexts
+
+Identity providers **SHOULD** support the device authorization grant
+([RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628){ target="_blank" })
+for platforms operating in contexts where browser redirect is impractical
+(e.g., CLI agents, voice assistants). The provider advertises support via the
+`grant_types_supported` field in its
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" } metadata.
+
+## Accelerated IdP Flow
+
+After account linking, the platform holds a valid IdP token. When the platform
+encounters a new business that trusts the same IdP, the platform chains the
+buyer's identity across trust domains: it obtains a **JWT authorization
+grant** from the IdP and presents it to the business's token endpoint. The
+business validates the grant and issues its own access token — no browser
+redirect required.
+
+This flow implements the identity and authorization chaining pattern described
+in
+[draft-ietf-oauth-identity-chaining](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-chaining-08){ target="_blank" }.
+
+### Flow
+
+1. Platform discovers `config.providers` in the business's identity linking
+   capability.
+2. Platform selects a provider it supports and already holds a valid token for.
+3. Platform requests a JWT authorization grant from the IdP via token exchange
+   ([RFC 8693](https://datatracker.ietf.org/doc/html/rfc8693){ target="_blank" }) at the IdP's
+   token endpoint:
+    * `grant_type`: `urn:ietf:params:oauth:grant-type:token-exchange`
+    * `subject_token`: the platform's existing IdP access token
+    * `subject_token_type`: `urn:ietf:params:oauth:token-type:access_token`
+    * `resource`: the business's authorization server issuer URI (per
+      [draft-ietf-oauth-identity-chaining §3.1](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-chaining-08#section-3.1){ target="_blank" }).
+      Platforms **MUST** use the `resource` parameter to identify the target
+      business. The IdP maps this value to the `aud` claim in the resulting
+      JWT authorization grant. Note: the chaining draft permits `audience` as
+      an alternative, but this specification requires `resource` because the
+      target is a concrete URI — not a logical audience identifier.
+    * `requested_token_type`: `urn:ietf:params:oauth:token-type:jwt`
+4. The IdP validates the subject token, verifies the platform is authorized
+   to request a grant for the target business, and returns a short-lived JWT
+   authorization grant with `issued_token_type` set to
+   `urn:ietf:params:oauth:token-type:jwt`.
+5. Platform presents the JWT authorization grant to the business's token
+   endpoint using the JWT bearer assertion grant
+   ([RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523){ target="_blank" }):
+    * `grant_type`: `urn:ietf:params:oauth:grant-type:jwt-bearer`
+    * `assertion`: the JWT authorization grant
+    * `scope`: the derived scope set from
+      [Scope Derivation](#scope-derivation) (e.g.,
+      `dev.ucp.shopping.checkout`)
+6. The business's authorization server validates the JWT authorization grant,
+   resolves the buyer identity, and issues an access token under its own
+   authority.
+7. Platform uses the business-issued access token for subsequent API calls
+   via the `Authorization: Bearer <access_token>` header.
+
+The platform **MUST NOT** present a raw IdP token directly to a business.
+Identity chaining ensures each business issues tokens under its own authority
+with the correct audience binding and scope policy.
+
+### JWT Authorization Grant
+
+The **JWT authorization grant** is a signed JWT
+([RFC 7519](https://datatracker.ietf.org/doc/html/rfc7519){ target="_blank" }) issued by the
+IdP that asserts the buyer's identity for use with a specific business. It is
+not an access token — it is a short-lived credential the platform presents to
+the business's authorization server to obtain one.
+
+The JWT authorization grant **MUST** contain at minimum:
+
+| Claim | Description |
+| :---- | :---------- |
+| `iss` | The IdP's issuer identifier. |
+| `sub` | The buyer's identifier at the IdP. |
+| `aud` | The business's authorization server issuer URI. **MUST** be restricted to a single authorization server. |
+| `exp` | Expiration time. **SHOULD** be no more than 60 seconds after `iat`. |
+| `iat` | Time at which the JWT was issued. |
+| `jti` | Unique token identifier for replay protection. |
+
+The IdP **MAY** include additional claims to convey authorization context,
+consent records, or other information relevant to the business's token
+issuance policy.
+
+### Business Token Issuance
+
+Upon receiving a JWT authorization grant at its token endpoint, the
+business's authorization server **MUST**:
+
+1. Validate the JWT per
+   [RFC 7523 Section 3](https://datatracker.ietf.org/doc/html/rfc7523#section-3){ target="_blank" }.
+2. Verify the `iss` claim identifies a provider listed in the business's
+   `config.providers`.
+3. Verify the `aud` claim matches the business's own authorization server
+   issuer URI.
+4. Verify the JWT signature using the IdP's published JWKS (`jwks_uri`).
+   If the JWKS cannot be retrieved, the business **MUST** fail closed and
+   reject the grant.
+5. Resolve the buyer identity from the `sub` claim.
+    * If the buyer has an existing account, proceed to step 6.
+    * If the buyer does not have an existing account, the business **MAY**
+      provision one automatically. If the business requires buyer
+      interaction (e.g., terms acceptance, onboarding), it **MUST** return
+      a UCP error response with a `continue_url` where the buyer can
+      complete the process. After the buyer completes onboarding, the
+      platform retries the grant presentation.
+6. Issue an access token scoped to the requested UCP scopes.
+
+The business **MUST** reject grants that are expired, malformed, or
+previously used.
+
+The business **MAY** perform **claims transcription** — mapping the IdP's
+subject identifier to a local buyer identifier, adjusting scopes, or applying
+data minimization — during token issuance. The semantics of shared claims
+(e.g., how `sub` maps to a local buyer identity) are established
+out-of-band between the IdP and the business when the trust relationship is
+configured. This specification does not prescribe the mechanism for that
+agreement.
+
+### Chaining Error Handling
+
+When validation fails at the business's token endpoint, the business
+**MUST** return a standard OAuth error response
+([RFC 6749 Section 5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2){ target="_blank" }).
+The following table maps validation failures to error responses:
+
+| Condition | Error | HTTP Status | Description |
+| :-------- | :---- | :---------- | :---------- |
+| JWT from untrusted IdP | `invalid_grant` | 400 | The `iss` claim does not match any provider in `config.providers`. |
+| Audience mismatch | `invalid_grant` | 400 | The `aud` claim does not match the business's issuer URI. |
+| JWT expired | `invalid_grant` | 400 | The `exp` claim indicates the grant has expired. |
+| JWT signature invalid | `invalid_grant` | 400 | Signature verification against the IdP's JWKS failed. |
+| JWT previously used | `invalid_grant` | 400 | The `jti` has already been consumed (replay). |
+| IdP JWKS unreachable | `server_error` | 500 | Business could not retrieve the IdP's JWKS. Business **MUST** fail closed. |
+| Unsupported scope | `invalid_scope` | 400 | Requested scope is not recognized or not permitted. |
+
+When account linking fails at the IdP (standard OAuth flow), the platform
+receives standard OAuth errors. If the buyer declines consent, the IdP
+returns `access_denied`. The platform **SHOULD** offer alternative providers
+or fall back to direct business-hosted OAuth.
+
+### Buyer Awareness
+
+When multiple identity providers are available, the platform **SHOULD** offer
+the buyer a choice of providers. Before initiating identity chaining, the
+platform **SHOULD** inform the buyer which business will receive their
+identity. The mechanism varies by platform modality and is not prescribed
+by this specification. Consent enforcement is the responsibility of the
+IdP's token exchange policy — the IdP **MUST NOT** issue JWT authorization
+grants for businesses the buyer has not authorized.
+
+### Token Lifecycle
+
+Identity chaining produces two independent token lifecycles. Each layer is
+managed through its own OAuth endpoints, and revocation at one layer does not
+automatically propagate to the other.
+
+**Business-issued tokens.** Access tokens issued by the business follow the
+business's token lifecycle. Businesses **SHOULD NOT** issue refresh tokens
+in response to a JWT bearer assertion grant — doing so creates credentials
+that outlive the IdP session, allowing continued access after the buyer
+revokes the IdP relationship
+([draft-ietf-oauth-identity-chaining §5.4](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-chaining-08#section-5.4){ target="_blank" }).
+When the business-issued access token expires, the platform **SHOULD**
+obtain a new JWT authorization grant from the IdP and re-present it to the
+business. Platforms **MUST** direct revocation requests
+([RFC 7009](https://datatracker.ietf.org/doc/html/rfc7009){ target="_blank" }) to the
+business's endpoints as discovered via
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }.
+
+**IdP tokens.** Tokens obtained during account linking follow the IdP's
+token lifecycle. Platforms **MUST** direct revocation of IdP tokens to the
+IdP's revocation endpoint as discovered via
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }.
+
+Revoking an IdP token prevents the platform from obtaining **new** JWT
+authorization grants, but does not retroactively invalidate business-issued
+tokens already in circulation. Conversely, revoking a business-issued token
+terminates access to that business but does not affect the platform's IdP
+token or tokens issued by other businesses.
+
+When the buyer initiates an unlink action:
+
+* The platform **SHOULD** revoke both the IdP token (at the IdP's revocation
+    endpoint) and the business-issued token (at the business's revocation
+    endpoint).
+* The business **MAY** independently revoke tokens it has issued — for
+    example, in response to a fraud signal or account closure — without
+    coordinating with the IdP.
+* The IdP **MAY** independently revoke the platform's token — for example,
+    when the buyer's IdP account is suspended — without coordinating with
+    individual businesses.
+
+## IdP Requirements
+
+Identity providers listed in `config.providers` **MUST** publish
+authorization server metadata via
+[RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }
+(`/.well-known/oauth-authorization-server`) or OpenID Connect Discovery
+(`/.well-known/openid-configuration`). The metadata **MUST** include, beyond
+the fields the respective specification already requires:
+
+* `revocation_endpoint` — required to support token revocation per the
+    [Token Lifecycle](#token-lifecycle) section.
+* `jwks_uri` — required so businesses can verify the signature on JWT
+    authorization grants issued by the IdP.
+* `urn:ietf:params:oauth:grant-type:token-exchange` in
+    `grant_types_supported` — required to enable the
+    [Accelerated IdP Flow](#accelerated-idp-flow).
+
+When processing token exchange requests for JWT authorization grants, the
+IdP **MUST**:
+
+* Authenticate the platform and verify it is authorized to present the
+    subject token
+    ([RFC 8693 Section 2.1](https://datatracker.ietf.org/doc/html/rfc8693#section-2.1){ target="_blank" }).
+* Verify the target business (identified by the `resource` parameter) is a
+    known relying party. The IdP **MUST** reject requests where the target
+    business is unknown or not permitted by policy
+    ([RFC 8693 Section 2.2.2](https://datatracker.ietf.org/doc/html/rfc8693#section-2.2.2){ target="_blank" }).
+* Issue a JWT authorization grant conforming to the
+    [JWT authorization grant](#jwt-authorization-grant) requirements.
+* Return `issued_token_type` as `urn:ietf:params:oauth:token-type:jwt` in
+    the token exchange response.
+
 ## Scopes
 
 Scopes define the permissions an identified buyer grants to a platform for a
@@ -270,14 +639,27 @@ If the derived scope set is empty (no capabilities in the intersection appear
 in `config.capabilities`), the platform **SHOULD** skip the identity linking
 flow — there are no buyer-scoped features to authorize for this business.
 
+### Scopes and External Identity Providers
+
+When a buyer's identity is established through an external IdP via the
+[Accelerated IdP Flow](#accelerated-idp-flow), UCP scopes are requested from
+the **business's** token endpoint during grant presentation — not from the
+IdP during account linking.
+
+IdP tokens carry IdP-defined scopes that authorize the platform to perform
+token exchange. Businesses **MUST** include UCP scopes in their
+`scopes_supported`
+([RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" }) metadata and
+issue access tokens carrying the granted UCP scopes.
+
 ### Consent Presentation
 
-Consent screens are rendered by the business's authorization server. This
-specification does not define scope description strings — the authorization
-server is responsible for presenting human-readable consent text for the
-scopes it supports. Consent screens **SHOULD** group scopes by capability
-rather than listing individual operations: for example, "Allow [platform] to
-view your order history".
+Consent screens are rendered by the authorization server (business or IdP).
+This specification does not define scope description strings — the
+authorization server is responsible for presenting human-readable consent text
+for the scopes it supports. Consent screens **SHOULD** group scopes by
+capability rather than listing individual operations: for example, "Allow
+[platform] to view your order history".
 
 ## Error Handling
 
@@ -324,8 +706,8 @@ account linking.
   (byte-for-byte). Platforms **MUST NOT** normalize before comparison.
   Normalization (e.g., stripping trailing slashes) is a known source of
   `iss` validation bypass.
-* **Transport security.** All communication between platform and business
-  **MUST** use HTTPS with a minimum of TLS 1.2
+* **Transport security.** All communication between platform, business, and
+  IdP **MUST** use HTTPS with a minimum of TLS 1.2
   ([RFC 6749 §1.6](https://datatracker.ietf.org/doc/html/rfc6749#section-1.6){ target="_blank" }).
 * **`scopes_supported`.** Businesses **MUST** populate `scopes_supported` in
   RFC 8414 metadata. Platforms **SHOULD** verify that the derived scope set is
@@ -334,27 +716,24 @@ account linking.
 * **Token revocation.** Platforms **MUST** revoke buyer identity tokens at the
   business's revocation endpoint (RFC 7009) when a buyer unlinks their account.
   Businesses **MUST** reject subsequent requests that present revoked tokens.
+* **Token scope.** IdP tokens **MUST NOT** be assumed to carry broader
+  permissions than those granted during account linking consent.
+* **Auth URL validation.** Platforms **SHOULD** verify that `auth_url` serves
+  valid [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414){ target="_blank" } metadata
+  before initiating account linking.
+* **JWT grant lifetime.** JWT authorization grants **MUST** be short-lived.
+  The `exp` claim **SHOULD** be no more than 60 seconds after `iat`. Short
+  lifetimes limit the window for grant theft and replay.
+* **JWT grant single use.** Businesses **SHOULD** enforce single-use JWT
+  authorization grants by tracking the `jti` claim within the grant's
+  validity window.
+* **Grant replay.** Businesses **MUST NOT** store or forward JWT
+  authorization grants received from platforms.
 
 ## Future Extensibility
 
-This specification intentionally scopes v1 to business-hosted OAuth 2.0.
-The schema and protocol are designed to accommodate two additional auth
+The schema and protocol are designed to accommodate additional authentication
 patterns as non-breaking extensions in future versions:
-
-### Delegated Identity Providers (`config.providers`)
-
-A future version will allow businesses to declare trusted external OAuth
-identity providers (e.g., `com.google`, `com.shopify`) in a `config.providers`
-map, keyed by reverse-domain identifier. Platforms that have already
-established an OAuth session with a trusted provider can present a
-JWT-based authorization grant to the business's token endpoint instead of
-initiating a new browser-based OAuth flow — useful for multi-merchant agentic
-commerce where N merchants should not require N separate consent screens.
-
-When `config.providers` is present, the platform uses the provider selection
-and identity chaining flows defined in that version. When `config.providers` is
-absent (as in v1), platforms **MUST** fall back to direct OAuth 2.0 against the
-business domain via RFC 8414 discovery.
 
 ### Multi-Mechanism Negotiation (`config.mechanisms`)
 
@@ -366,14 +745,14 @@ and mechanism-specific fields. Platforms will select the first entry whose
 cipher suite negotiation.
 
 When `config.mechanisms` is present, platforms use the mechanism selection
-algorithm defined in that version. When absent (as in v1), platforms **MUST**
-treat OAuth 2.0 as the implicit mechanism.
+algorithm defined in that version. When absent (as in the current version),
+platforms **MUST** treat OAuth 2.0 as the implicit mechanism.
 
 **Forward-compatibility rule for platforms:** When `config` contains fields
-not defined in this version of the spec (`providers`, `mechanisms`, or any
-other future field), platforms **MUST** ignore those fields and proceed using
-OAuth 2.0 with RFC 8414 discovery on the business domain, as defined here.
-This ensures v1 platform implementations remain valid as the spec evolves.
+not defined in this version of the spec (`mechanisms` or any other future
+field), platforms **MUST** ignore those fields and proceed using OAuth 2.0
+with RFC 8414 discovery on the business domain, as defined here. This ensures
+current platform implementations remain valid as the spec evolves.
 
 ## Examples
 
@@ -395,7 +774,11 @@ Example metadata hosted at `/.well-known/oauth-authorization-server` per
     "dev.ucp.shopping.order:manage"
   ],
   "response_types_supported": ["code"],
-  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "grant_types_supported": [
+    "authorization_code",
+    "refresh_token",
+    "urn:ietf:params:oauth:grant-type:jwt-bearer"
+  ],
   "code_challenge_methods_supported": ["S256"],
   "token_endpoint_auth_methods_supported": ["client_secret_basic"],
   "authorization_response_iss_parameter_supported": true,
@@ -405,7 +788,10 @@ Example metadata hosted at `/.well-known/oauth-authorization-server` per
 
 Note: `authorization_response_iss_parameter_supported: true` advertises
 RFC 9207 support. `code_challenge_methods_supported: ["S256"]` signals PKCE.
-Both **MUST** be present in UCP-compliant metadata.
+Both **MUST** be present in UCP-compliant metadata. The
+`urn:ietf:params:oauth:grant-type:jwt-bearer` grant type indicates the
+business accepts JWT authorization grants from trusted identity providers via
+the [Accelerated IdP Flow](#accelerated-idp-flow).
 
 ### Business Profile (`/.well-known/ucp`)
 
@@ -421,6 +807,14 @@ checkout without it:
         "spec": "https://ucp.dev/specification/identity-linking",
         "schema": "https://ucp.dev/schemas/common/identity_linking.json",
         "config": {
+          "providers": {
+            "app.example.login": {
+              "auth_url": "https://accounts.example-login.app/"
+            },
+            "com.example.merchant": {
+              "auth_url": "https://merchant.example.com/"
+            }
+          },
           "capabilities": {
             "dev.ucp.shopping.checkout": {},
             "dev.ucp.shopping.order": {
@@ -438,12 +832,12 @@ checkout without it:
 **Reading this config:**
 
 * `dev.ucp.shopping.checkout`: present in the map, no `auth_required` flag
-  (defaults to `false`) → buyer identity upgrades the experience
+  (defaults to `false`) — buyer identity upgrades the experience
   (e.g., pre-filled address) but is not required. Scope token: `dev.ucp.shopping.checkout`.
-* `dev.ucp.shopping.order`: `auth_required: true` → business returns
+* `dev.ucp.shopping.order`: `auth_required: true` — business returns
   `identity_required` without a buyer token. Scope tokens:
   `dev.ucp.shopping.order:read`, `dev.ucp.shopping.order:manage`.
-* Any capability not listed (e.g., `dev.ucp.shopping.cart`) → no
+* Any capability not listed (e.g., `dev.ucp.shopping.cart`) — no
   buyer-scoped features; operates at public / agent-authenticated level only.
 
 ### End-to-End Walkthrough
@@ -457,8 +851,8 @@ and order capabilities).
 **Step 1 — Scope derivation.** Platform reads business's
 `config.capabilities`:
 
-* `dev.ucp.shopping.checkout` → scope: `dev.ucp.shopping.checkout`
-* `dev.ucp.shopping.order` (scopes: `["read", "manage"]`) → scopes:
+* `dev.ucp.shopping.checkout` — scope: `dev.ucp.shopping.checkout`
+* `dev.ucp.shopping.order` (scopes: `["read", "manage"]`) — scopes:
   `dev.ucp.shopping.order:read`, `dev.ucp.shopping.order:manage`
 
 Derived scope set: `dev.ucp.shopping.checkout dev.ucp.shopping.order:read dev.ucp.shopping.order:manage`
